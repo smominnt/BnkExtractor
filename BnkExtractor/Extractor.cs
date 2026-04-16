@@ -44,7 +44,7 @@ namespace BnkExtractor
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogVerbose(ex.ToString());
+                    Logger.LogError(ex.ToString());
                 }
                 finally
                 {
@@ -77,7 +77,7 @@ namespace BnkExtractor
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogVerbose(ex.ToString());
+                    Logger.LogError(ex.ToString());
                 }
                 finally
                 {

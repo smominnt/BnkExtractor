@@ -17,7 +17,7 @@ namespace BnkExtractor
             Warning += s => Console.WriteLine($"Warning: {s}");
             Error += s => Console.WriteLine($"Error: {s}");
             Fatal += s => Console.WriteLine($"Fatal: {s}");
-            Verbose += s => Console.WriteLine($"Verbose: {s}");
+            // Verbose += s => Console.WriteLine($"Verbose: {s}");
 #if DEBUG
             Debug += s => Console.WriteLine($"Debug: {s}");
 #endif

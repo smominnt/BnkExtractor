@@ -102,8 +102,8 @@ namespace BnkExtractor.BnkExtr
                 return wemDataMap;
             }
 
-            Logger.LogVerbose($"Found {files.Count} WEM files");
-            Logger.LogVerbose("Start extracting...");
+            Logger.LogInfo($"Found {files.Count} WEM files");
+            Logger.LogInfo("Start extracting...");
 
             foreach (Index index in files)
             {
@@ -119,8 +119,8 @@ namespace BnkExtractor.BnkExtr
                 //Logger.LogVerbose(wem_filename);
             }
 
-            Logger.LogVerbose($"Files were extracted to memory");
             return wemDataMap;
+            Logger.LogInfo($"Files were extracted to memory");
         }
 
 
@@ -256,8 +256,8 @@ namespace BnkExtractor.BnkExtr
                     // I found it in an Init.bnk file
                     if (contentSection.size != 168)
                     {
-                        Logger.LogError($"ENVS section is {contentSection.size} not 168 bytes. Skipping read for this section...");
-                        Logger.LogError($"\tAddress: 0x{sectionPosition.ToString("X")}");
+                        Logger.LogVerbose($"ENVS section is {contentSection.size} not 168 bytes. Skipping read for this section...");
+                        Logger.LogVerbose($"\tAddress: 0x{sectionPosition.ToString("X")}");
                     }
                     else
                     {
