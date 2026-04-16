@@ -46,7 +46,7 @@ namespace BnkExtractor.BnkExtr
                 outputDirectory = CreateOutputDirectory(bnkFilepath);
             }
 
-            long dataOffset = CoreParse(bnkReader, outputDirectory, swapByteOrder, dumpObjectsTxt, ref files);
+            long dataOffset = CoreParse(bnkReader, outputDirectory, swapByteOrder, dumpObjectsTxt, ref files, out var eventToMediaIds);
 
             // Extract WEM files
             if (dataOffset == 0U || files.Count == 0)
@@ -81,7 +81,7 @@ namespace BnkExtractor.BnkExtr
         /// </summary>
         /// <param name="bnkFilepath">The path to the bnk file to test</param>
         /// <param name="swapByteOrder">Swap byte order (use it for unpacking 'Army of Two')</param>
-        internal static Dictionary<uint, MemoryStream> ParseToMemory(string bnkFilepath, bool swapByteOrder, bool noDirectory, bool dumpObjectsTxt)
+        internal static (Dictionary<uint, MemoryStream> wemData, Dictionary<uint, uint> mediaToEvent) ParseToMemory(string bnkFilepath, bool swapByteOrder, bool noDirectory, bool dumpObjectsTxt)
         {
             using var bnkReader = new BinaryReader(File.OpenRead(bnkFilepath));
             var files = new List<Index>();
@@ -92,15 +92,22 @@ namespace BnkExtractor.BnkExtr
                 outputDirectory = CreateOutputDirectory(bnkFilepath);
             }
 
-            long dataOffset = CoreParse(bnkReader, outputDirectory, swapByteOrder, dumpObjectsTxt, ref files);
+            long dataOffset = CoreParse(bnkReader, outputDirectory, swapByteOrder, dumpObjectsTxt, ref files, out var eventToMediaIds);
+
             var wemDataMap = new Dictionary<uint, MemoryStream>();
+            var mediaToEvent = new Dictionary<uint, uint>();
 
             // Extract WEM files
             if (dataOffset == 0U || files.Count == 0)
             {
                 Logger.LogError("No WEM files discovered to be extracted");
-                return wemDataMap;
+                return (wemDataMap, mediaToEvent);
             }
+
+            foreach (var (eventId, mediaIds) in eventToMediaIds)
+                foreach (uint mediaId in mediaIds)
+                    mediaToEvent.TryAdd(mediaId, eventId);
+
 
             Logger.LogInfo($"Found {files.Count} WEM files");
             Logger.LogInfo("Start extracting...");
@@ -119,12 +126,156 @@ namespace BnkExtractor.BnkExtr
                 //Logger.LogVerbose(wem_filename);
             }
 
-            return wemDataMap;
             Logger.LogInfo($"Files were extracted to memory");
+            return (wemDataMap, mediaToEvent);
         }
 
 
-        private static long CoreParse(BinaryReader bnkReader, string outputDirectory, bool swapByteOrder, bool dumpObjectsTxt, ref List<Index> files)
+
+        /// <summary>
+        /// Builds a mapping from event name → list of WEM IDs using the provided event table.
+        /// event_table: dict of event_name → event_id (uint)
+        /// Returns: dict of event_name → list of WEM IDs
+        /// </summary>
+        public static Dictionary<string, List<uint>> BuildEventToWemMap(
+            string bnkFilepath,
+            Dictionary<string, uint> eventTable,
+            bool swapByteOrder = false)
+        {
+            // Step 1: Parse HIRC to build the full resolution chain
+            using var reader = new BinaryReader(File.OpenRead(bnkFilepath));
+
+            // action_id → sound object id (from CAkActionPlay.idExt)
+            var actionToSound = new Dictionary<uint, uint>();
+            // sound object id → media/WEM id (from CAkSound)
+            var soundToMedia = new Dictionary<uint, uint>();
+            // event object id → list of action_ids (from CAkEvent)
+            var eventToActions = new Dictionary<uint, List<uint>>();
+
+            var contentSection = new Section();
+            var bankHeader = new BankHeader();
+
+            while (ReadContent(reader, ref contentSection))
+            {
+                long sectionPosition = reader.BaseStream.Position;
+
+                if (swapByteOrder)
+                    contentSection.size = Swap32(contentSection.size);
+
+                if (contentSection.sign == "BKHD")
+                {
+                    ReadContent(reader, ref bankHeader);
+                    reader.BaseStream.Position += contentSection.size - BankHeader.GetDataSize();
+                }
+                else if (contentSection.sign == "HIRC")
+                {
+                    uint objectCount = reader.ReadUInt32();
+
+                    for (var i = 0U; i < objectCount; ++i)
+                    {
+                        ObjectType oType = (ObjectType)reader.ReadSByte();
+                        uint oSize = reader.ReadUInt32();
+                        long dataStart = reader.BaseStream.Position;
+                        uint oId = reader.ReadUInt32();
+
+                        if (oType == ObjectType.Event) // 0x04
+                        {
+                            var actionIds = new List<uint>();
+                            uint actionCount = (bankHeader.version >= 134)
+                                ? reader.ReadByte()
+                                : reader.ReadUInt32();
+
+                            for (var j = 0U; j < actionCount; ++j)
+                                actionIds.Add(reader.ReadUInt32());
+
+                            eventToActions[oId] = actionIds;
+                        }
+                        else if (oType == ObjectType.EventAction) // 0x03 = CAkActionPlay
+                        {
+                            // Layout from dataStart (after ulID u32):
+                            //   u16 ulActionType  (+0)
+                            //   u8  idExt_hi      (+2)  — scope byte
+                            //   u8  idExt_type    (+3)  — action type byte  
+                            //   u32 idExt         (+4)  ← target sound object ID
+                            // But wwiser shows: offset from dataStart:
+                            //   +0  u32 ulID   (already read as oId)
+                            //   +4  u16 ulActionType
+                            //   +6  u8  scope
+                            //   +7  u8  action type
+                            //   +8  u32 idExt  ← this is the sound/container object id
+                            reader.BaseStream.Position = dataStart + 8; // skip ulID(4) + ulActionType(2) + scope(1) + actionType(1)
+                            uint targetSoundId = reader.ReadUInt32();
+                            actionToSound[oId] = targetSoundId;
+                        }
+                        else if (oType == ObjectType.SoundEffectOrVoice) // 0x02 = CAkSound
+                        {
+                            // Layout from dataStart (after ulID u32):
+                            //   +0  u32 ulID          (already read as oId)
+                            //   +4  u32 unknown/flags
+                            //   +8  u8  pluginType
+                            //   +9  u32 sourceID (= media/WEM id)
+                            // Wwise SDK / wwiser confirmed offset: skip 4 bytes of flags, 1 byte pluginType
+                            reader.BaseStream.Position = dataStart + 4; // skip ulID(4)
+                            reader.ReadUInt32();                         // skip AkMediaInformation.uFileID or similar flags field
+                            reader.ReadByte();                           // skip uInMemoryMediaSize or plugin type byte
+                            uint mediaId = reader.ReadUInt32();          // sourceID = WEM file id
+
+                            soundToMedia[oId] = mediaId;
+                            Logger.LogVerbose($"Sound {oId} → Media {mediaId}");
+                        }
+
+                        reader.BaseStream.Position = dataStart + oSize;
+                    }
+                }
+                else
+                {
+                    // Skip all other sections
+                }
+
+                reader.BaseStream.Position = sectionPosition + contentSection.size;
+            }
+
+            // Step 2: Walk the chain for each named event
+            // event_name → event_id → action_ids → sound_ids → media_ids
+            var result = new Dictionary<string, List<uint>>();
+
+            foreach (var (eventName, eventId) in eventTable)
+            {
+                var wemIds = new List<uint>();
+
+                if (!eventToActions.TryGetValue(eventId, out var actionIds))
+                {
+                    Logger.LogError($"Event '{eventName}' (id={eventId}) not found in HIRC");
+                    result[eventName] = wemIds;
+                    continue;
+                }
+
+                foreach (uint actionId in actionIds)
+                {
+                    if (!actionToSound.TryGetValue(actionId, out uint soundId))
+                    {
+                        Logger.LogVerbose($"  Action {actionId} → no CAkActionPlay found");
+                        continue;
+                    }
+
+                    if (!soundToMedia.TryGetValue(soundId, out uint mediaId))
+                    {
+                        Logger.LogVerbose($"  Sound {soundId} → no CAkSound found (may be a container)");
+                        continue;
+                    }
+
+                    wemIds.Add(mediaId);
+                    Logger.LogVerbose($"  {eventName} → action {actionId} → sound {soundId} → {mediaId}.wem");
+                }
+
+                result[eventName] = wemIds;
+            }
+
+            return result;
+        }
+
+
+        private static long CoreParse(BinaryReader bnkReader, string outputDirectory, bool swapByteOrder, bool dumpObjectsTxt, ref List<Index> files, out Dictionary<uint, List<uint>> eventToMediaIds)
         {
             long dataOffset = 0;
             var contentSection = new Section();
@@ -132,6 +283,11 @@ namespace BnkExtractor.BnkExtr
             var objects = new List<Object>();
             var eventObjects = new SortedDictionary<uint, EventObject>();
             var eventActionObjects = new SortedDictionary<uint, EventActionObject>();
+
+            // NEW: chain resolution maps
+            var actionToSound = new Dictionary<uint, uint>();   // actionId → soundObjectId
+            var soundToMedia = new Dictionary<uint, uint>();    // soundObjectId → mediaId (WEM)
+            eventToMediaIds = new Dictionary<uint, List<uint>>();
 
             while (ReadContent(bnkReader, ref contentSection))
             {
@@ -183,32 +339,25 @@ namespace BnkExtractor.BnkExtr
 
                     for (var i = 0U; i < objectCount; ++i)
                     {
-                        var @object = new Object();
-                        ReadContent(bnkReader, ref @object);
+                        ObjectType oType = (ObjectType)bnkReader.ReadSByte();
+                        uint oSize = bnkReader.ReadUInt32();
+                        long dataStart = bnkReader.BaseStream.Position;
+                        uint oId = bnkReader.ReadUInt32();
 
-                        if (@object.type == ObjectType.Event)
+
+                        if (oType == ObjectType.Event)
                         {
                             var @event = new EventObject();
-
-                            if (bankHeader.version >= 134)
-                            {
-                                byte count = bnkReader.ReadByte();
-                                @event.action_count = (uint)count;
-                            }
-                            else
-                            {
-                                @event.action_count = bnkReader.ReadUInt32();
-                            }
+                            @event.action_count = (bankHeader.version >= 134)
+                                ? bnkReader.ReadByte()
+                                : bnkReader.ReadUInt32();
 
                             for (var j = 0U; j < @event.action_count; ++j)
-                            {
-                                uint actionId = bnkReader.ReadUInt32();
-                                @event.action_ids.Add(actionId);
-                            }
+                                @event.action_ids.Add(bnkReader.ReadUInt32());
 
-                            eventObjects[@object.id] = @event;
+                            eventObjects[oId] = @event;
                         }
-                        else if (@object.type == ObjectType.EventAction)
+                        else if (oType == ObjectType.EventAction)
                         {
                             var eventAction = new EventActionObject();
 
@@ -216,30 +365,43 @@ namespace BnkExtractor.BnkExtr
                             eventAction.action_type = (EventActionType)bnkReader.ReadSByte();
                             eventAction.game_object_id = bnkReader.ReadUInt32();
 
-                            bnkReader.BaseStream.Position += 1;
+                            // NEW: store the target sound object id
+                            // game_object_id IS the idExt/target for CAkActionPlay
+                            actionToSound[oId] = eventAction.game_object_id;
 
+                            bnkReader.BaseStream.Position += 1;
                             eventAction.parameter_count = bnkReader.ReadByte();
 
                             for (int j = 0; j < eventAction.parameter_count; ++j)
                             {
-                                EventActionParameterType parameter_type = (EventActionParameterType)bnkReader.ReadSByte();
-                                eventAction.parameters_types.Add(parameter_type);
+                                eventAction.parameters_types.Add((EventActionParameterType)bnkReader.ReadSByte());
                             }
-
                             for (var j = 0U; j < (uint)eventAction.parameter_count; ++j)
                             {
-                                sbyte parameter = bnkReader.ReadSByte();
-                                eventAction.parameters.Add(parameter);
+                                eventAction.parameters.Add(bnkReader.ReadSByte());
                             }
 
                             bnkReader.BaseStream.Position += 1;
-                            bnkReader.BaseStream.Position += @object.size - 13 - eventAction.parameter_count * 2;
+                            bnkReader.BaseStream.Position += oSize - 13 - eventAction.parameter_count * 2;
 
-                            eventActionObjects[@object.id] = eventAction;
+                            eventActionObjects[oId] = eventAction;
+                        }
+                        else if (oType == ObjectType.SoundEffectOrVoice)
+                        {
+                            // NEW: read the media id from CAkSound
+                            // dataStart is after the type+size bytes, oId already read (+4)
+                            // skip 4 bytes flags, 1 byte plugin type, then read sourceId
+                            bnkReader.BaseStream.Position = dataStart + 4;
+                            bnkReader.ReadUInt32(); // skip flags
+                            bnkReader.ReadByte();   // skip plugin type byte
+                            uint mediaId = bnkReader.ReadUInt32();
+                            soundToMedia[oId] = mediaId;
+                            Logger.LogVerbose($"Sound {oId} → Media {mediaId}");
                         }
 
-                        bnkReader.BaseStream.Position += @object.size - sizeof(uint);
-                        objects.Add(@object);
+                        bnkReader.BaseStream.Position = dataStart + oSize;
+                        var obj = new Object { id = oId, type = oType, size = oSize };
+                        objects.Add(obj);
                     }
                 }
                 else if (contentSection.sign == "PLAT")
@@ -311,6 +473,22 @@ namespace BnkExtractor.BnkExtr
 
                 // Seek to the end of the section
                 bnkReader.BaseStream.Position = sectionPosition + contentSection.size;
+            }
+
+            // NEW: resolve full chain now that all objects are read
+            foreach (var (eventId, eventObj) in eventObjects)
+            {
+                var mediaIds = new List<uint>();
+                foreach (uint actionId in eventObj.action_ids)
+                {
+                    if (actionToSound.TryGetValue(actionId, out uint soundId) &&
+                        soundToMedia.TryGetValue(soundId, out uint mediaId))
+                    {
+                        mediaIds.Add(mediaId);
+                    }
+                }
+                if (mediaIds.Count > 0)
+                    eventToMediaIds[eventId] = mediaIds;
             }
 
             // Reset EOF
