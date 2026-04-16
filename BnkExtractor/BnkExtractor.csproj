@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFramework>net6</TargetFramework>
+		<TargetFramework>net10.0</TargetFramework>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 	</PropertyGroup>
 
@@ -12,6 +12,9 @@
 	<ItemGroup>
 		<None Remove="Ww2ogg\Codebooks\*.bin" />
 		<EmbeddedResource Include="Ww2ogg\Codebooks\*.bin" />
+		<None Update="Ww2ogg\Codebooks\packed_codebooks_aoTuV_603.bin">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</None>
 	</ItemGroup>
 
 </Project>
